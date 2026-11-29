@@ -130,6 +130,12 @@ public final class TrustStore {
         return new ArrayList<>(trusted.keySet());
     }
 
+    public synchronized List<String> pairingIds() {
+        Instant now = Instant.now();
+        pairings.values().removeIf(entry -> entry.expiry().isBefore(now));
+        return new ArrayList<>(pairings.keySet());
+    }
+
     private static JsonObject read(Path file) throws IOException {
         return JsonParser.parseString(Files.readString(file)).getAsJsonObject();
     }

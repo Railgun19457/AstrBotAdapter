@@ -12,6 +12,7 @@ dependencies {
     compileOnly 'com.google.inject:guice:5.1.0'
     implementation 'com.google.code.gson:gson:2.11.0'
     implementation 'org.java-websocket:Java-WebSocket:1.5.7'
+    implementation 'dev.dejvokep:boosted-yaml:1.3.8'
 }
 
 sourceSets.main.java {

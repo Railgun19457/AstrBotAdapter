@@ -2,6 +2,8 @@ package io.github.railgun19457.astrbotadapter.fabric;
 
 import com.google.gson.JsonObject;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
 import io.github.railgun19457.astrbotadapter.common.EndpointHost;
 import io.github.railgun19457.astrbotadapter.protocol.SecureChannel;
 import io.github.railgun19457.astrbotadapter.transport.AdapterServer.RequestFailure;
@@ -19,6 +21,7 @@ import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.stats.Stats;
 
 import java.util.ArrayList;
 import java.util.Base64;
@@ -66,20 +69,23 @@ public final class FabricMod implements DedicatedServerModInitializer {
             if (active == null || active.backendMode()) {
                 return;
             }
-            var settings = active.settings();
-            String text = message.signedContent();
-            if (settings.chat() && text.startsWith(settings.prefix())) {
-                var data = playerData(player, false, false);
-                data.addProperty("text", limit(text.substring(settings.prefix().length()).strip(), 1500));
-                active.publish("chat.message", data);
-            }
+            active.publishChat(playerData(player, false, false), message.signedContent());
         });
-        CommandRegistrationCallback.EVENT.register((dispatcher, registry, environment) -> dispatcher.register(
-            Commands.literal("astrbot")
-                .executes(context -> onCommand(context.getSource(), ""))
-                .then(Commands.argument("arguments", StringArgumentType.greedyString())
-                    .executes(context -> onCommand(context.getSource(), StringArgumentType.getString(context, "arguments"))))
-        ));
+        CommandRegistrationCallback.EVENT.register((dispatcher, registry, environment) -> {
+            dispatcher.register(
+                Commands.literal("astrbot")
+                    .executes(context -> onCommand(context.getSource(), ""))
+                    .then(Commands.argument("arguments", StringArgumentType.greedyString())
+                        .suggests((context, builder) -> onSuggest(context.getSource(), builder))
+                        .executes(context -> onCommand(context.getSource(), StringArgumentType.getString(context, "arguments"))))
+            );
+            dispatcher.register(
+                Commands.literal("ai")
+                    .executes(context -> onAiCommand(context.getSource(), ""))
+                    .then(Commands.argument("message", StringArgumentType.greedyString())
+                        .executes(context -> onAiCommand(context.getSource(), StringArgumentType.getString(context, "message"))))
+            );
+        });
     }
 
     private void start(MinecraftServer server) {
@@ -158,12 +164,20 @@ public final class FabricMod implements DedicatedServerModInitializer {
         if (ticksPerSecond != null) {
             result.addProperty("tps", ticksPerSecond);
         }
-        if (assets && server.getStatus() != null) {
-            server.getStatus().favicon().ifPresent(icon -> {
-                if (icon.iconBytes().length <= 24_000) {
-                    result.addProperty("icon", "data:image/png;base64," + Base64.getEncoder().encodeToString(icon.iconBytes()));
+        if (assets) {
+            if (server.getStatus() != null) {
+                server.getStatus().favicon().ifPresent(icon -> {
+                    if (icon.iconBytes().length <= 24_000) {
+                        result.addProperty("icon", "data:image/png;base64," + Base64.getEncoder().encodeToString(icon.iconBytes()));
+                    }
+                });
+            }
+            if (!result.has("icon")) {
+                String fallbackIcon = readServerIcon();
+                if (fallbackIcon != null && fallbackIcon.length() <= 32_768) {
+                    result.addProperty("icon", fallbackIcon);
                 }
-            });
+            }
         }
         return result;
     }
@@ -189,6 +203,17 @@ public final class FabricMod implements DedicatedServerModInitializer {
     private JsonObject playerSnapshot(ServerPlayer player, boolean assets) {
         var result = playerData(player, assets, true);
         result.addProperty("health", player.getHealth());
+        result.addProperty("max_health", player.getMaxHealth());
+        result.addProperty("food_level", player.getFoodData().getFoodLevel());
+        result.addProperty("saturation", player.getFoodData().getSaturationLevel());
+        result.addProperty("level", player.experienceLevel);
+        result.addProperty("exp", player.experienceProgress);
+        result.addProperty("is_op", Commands.hasPermission(Commands.LEVEL_ADMINS).test(player.createCommandSourceStack()));
+        try {
+            result.addProperty("play_time_seconds", player.getStats().getValue(Stats.CUSTOM.get(Stats.PLAY_TIME)) / 20L);
+        } catch (RuntimeException ignored) {
+            // Statistic lookup is optional.
+        }
         result.addProperty("world", player.level().dimension().identifier().toString());
         result.addProperty("game_mode", player.gameMode().getName().toUpperCase(Locale.ROOT));
         var pos = player.position();
@@ -255,44 +280,63 @@ public final class FabricMod implements DedicatedServerModInitializer {
         }
     }
 
+    private int onAiCommand(CommandSourceStack source, String message) {
+        var active = host;
+        if (active == null) {
+            source.sendFailure(Component.literal("AstrBotAdapter is offline"));
+            return 0;
+        }
+        var player = source.getPlayer();
+        if (active.backendMode() || player == null) {
+            source.sendFailure(Component.literal("Only players on standalone servers can use /ai"));
+            return 0;
+        }
+        String question = message.strip();
+        if (!active.settings().ai() || question.isEmpty()) {
+            source.sendFailure(Component.literal("Usage: /ai <message>"));
+            return 0;
+        }
+        if (active.connections() == 0) {
+            source.sendFailure(Component.literal("AstrBot is not connected"));
+            return 0;
+        }
+        String trimmed = limit(question, 1500);
+        player.sendSystemMessage(Component.literal(active.formatPrivateEcho(player.getGameProfile().name(), trimmed)));
+        var data = playerData(player, false, false);
+        data.addProperty("text", trimmed);
+        active.publish("ai.request", data);
+        return 1;
+    }
+
     private int onCommand(CommandSourceStack source, String arguments) {
         var active = host;
         if (active == null) {
             source.sendFailure(Component.literal("AstrBotAdapter is offline"));
             return 0;
         }
-        String[] args = arguments.strip().split("\\s+");
-        var player = source.getPlayer();
         boolean admin = Commands.hasPermission(Commands.LEVEL_ADMINS).test(source);
-        if (!active.backendMode() && player != null && (args[0].equals("ai") || args[0].equals("ai-public"))) {
-            boolean publicly = args[0].equals("ai-public");
-            String question = arguments.strip().substring(args[0].length()).strip();
-            if (!active.settings().ai() || question.isEmpty() || (publicly && !admin)) {
-                source.sendFailure(Component.literal("Usage or permission: /astrbot ai <message>"));
-                return 0;
-            }
-            if (active.connections() == 0) {
-                source.sendFailure(Component.literal("AstrBot is not connected"));
-                return 0;
-            }
-            var data = playerData(player, false, false);
-            data.addProperty("text", limit(question, 1500));
-            data.addProperty("public", publicly);
-            active.publish("ai.request", data);
-            return 1;
+        if (!admin) {
+            source.sendFailure(Component.literal("No permission"));
+            return 0;
         }
-        if (!active.backendMode() && player != null && args[0].equals("bind")) {
-            if (args.length != 2 || !args[1].matches("[A-Z2-7]{8}") || active.connections() == 0) {
-                source.sendFailure(Component.literal("Usage: /astrbot bind <code> (AstrBot must be connected)"));
-                return 0;
-            }
-            var data = playerData(player, false, false);
-            data.addProperty("code", args[1]);
-            active.publish("player.bind", data);
-            source.sendSuccess(() -> Component.literal("Binding submitted to AstrBot"), false);
-            return 1;
-        }
-        source.sendSuccess(() -> Component.literal(admin ? active.admin(args) : "/astrbot ai <message> | /astrbot bind <code>"), false);
+        String[] args = arguments.strip().isEmpty() ? new String[0] : arguments.strip().split("\\s+");
+        source.sendSuccess(() -> Component.literal(active.admin(args)), false);
         return 1;
+    }
+
+    private CompletableFuture<Suggestions> onSuggest(CommandSourceStack source, SuggestionsBuilder builder) {
+        var active = host;
+        if (active == null) {
+            return builder.buildFuture();
+        }
+        String remaining = builder.getRemaining();
+        String[] args = remaining.isEmpty() ? new String[]{""} : remaining.split(" ", -1);
+        int lastSpace = remaining.lastIndexOf(' ');
+        SuggestionsBuilder tokenBuilder = lastSpace >= 0 ? builder.createOffset(builder.getStart() + lastSpace + 1) : builder;
+        boolean admin = Commands.hasPermission(Commands.LEVEL_ADMINS).test(source);
+        for (String suggestion : active.complete(args, admin)) {
+            tokenBuilder.suggest(suggestion);
+        }
+        return tokenBuilder.buildFuture();
     }
 }

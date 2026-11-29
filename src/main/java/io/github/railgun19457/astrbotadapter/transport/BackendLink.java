@@ -13,7 +13,6 @@ import org.java_websocket.protocols.Protocol;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocketFactory;
 import java.io.IOException;
-import java.net.InetAddress;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
@@ -55,24 +54,14 @@ public final class BackendLink implements AutoCloseable {
         String scheme = url.getScheme();
         String host = url.getHost();
         if (host == null || url.getUserInfo() != null || url.getFragment() != null || url.getQuery() != null
-                || !("ws".equals(scheme) || "wss".equals(scheme))
-                || (scheme.equals("ws") && !isLoopback(host))) {
-            throw new IllegalArgumentException("backend.url must use wss:// or a loopback ws:// address");
+                || !("ws".equals(scheme) || "wss".equals(scheme))) {
+            throw new IllegalArgumentException("backend.url must use a valid ws:// or wss:// address");
         }
         pairingId = config.getProperty("backend.pairing_id", "");
         pairingCode = SecureChannel.bytes(config.getProperty("backend.pairing_code", ""));
         if (trust.keyFor(upstream) == null && (pairingId.length() != 22 || pairingCode.length != 24)) {
             throw new IllegalArgumentException("A backend pairing ID and code are required on first connection");
         }
-    }
-
-    private static boolean isLoopback(String host) throws IOException {
-        for (InetAddress address : InetAddress.getAllByName(host)) {
-            if (!address.isLoopbackAddress()) {
-                return false;
-            }
-        }
-        return true;
     }
 
     public String description() {

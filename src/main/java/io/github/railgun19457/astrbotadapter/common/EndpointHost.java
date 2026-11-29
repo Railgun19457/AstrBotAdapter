@@ -3,16 +3,24 @@ package io.github.railgun19457.astrbotadapter.common;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import dev.dejvokep.boostedyaml.YamlDocument;
+import dev.dejvokep.boostedyaml.dvs.versioning.BasicVersioning;
+import dev.dejvokep.boostedyaml.settings.dumper.DumperSettings;
+import dev.dejvokep.boostedyaml.settings.general.GeneralSettings;
+import dev.dejvokep.boostedyaml.settings.loader.LoaderSettings;
+import dev.dejvokep.boostedyaml.settings.updater.UpdaterSettings;
 import io.github.railgun19457.astrbotadapter.protocol.SecureChannel;
 import io.github.railgun19457.astrbotadapter.transport.AdapterServer;
 import io.github.railgun19457.astrbotadapter.transport.AdapterServer.RequestFailure;
 import io.github.railgun19457.astrbotadapter.transport.BackendLink;
 import io.github.railgun19457.astrbotadapter.transport.TrustStore;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
@@ -36,7 +44,10 @@ import java.util.stream.Collectors;
 public final class EndpointHost implements AutoCloseable {
     private static final Gson JSON = new Gson();
     private static final Pattern SKIN_URL = Pattern.compile("https?://textures\\.minecraft\\.net/texture/([0-9a-f]{32,64})");
-    private static final Pattern CHAT_FIELD = Pattern.compile("\\{(?:platform|sender|message)\\}");
+    private static final String DEFAULT_AI_NAME = "AI";
+    private static final String DEFAULT_GROUP_REPLY = "<{ai_name}> {message}";
+    private static final String DEFAULT_PRIVATE_ECHO = "[AI私聊] <{player}> {message}";
+    private static final String DEFAULT_PRIVATE_REPLY = "[AI私聊] <{ai_name}> {message}";
     private final AdapterServer link;
     private final TrustStore trust;
     private final TrustStore backendTrust;
@@ -70,33 +81,27 @@ public final class EndpointHost implements AutoCloseable {
         managedFile = folder.resolve("managed-runtime.properties");
         diagnostics = new ServerDiagnostics(folder, logger);
         defaultCommand = role.equals("velocity") ? "velocity" : "list";
-        Path file = folder.resolve("config.properties");
-        if (reader == null && Files.notExists(file)) {
-            Files.writeString(file, """
-                node.id=%s
-                node.name=%s
-                transport.host=127.0.0.1
-                transport.port=%d
-                transport.path=/astrbot
-                features.chat=true
-                features.ai=true
-                features.player_events=true
-                features.offline_players=true
-                features.log_query=false
-                chat.prefix=*
-                chat.incoming_format=[{platform}] {sender}: {message}
-                commands.enabled=false
-                commands.allow=%s
-                # Standalone servers can join a Velocity proxy by setting backend.url and backend.proxy_id.
-                """.formatted(defaultId, defaultId, defaultPort, defaultCommand));
+        Path file = folder.resolve("config.yml");
+        if (reader != null) {
+            readConfig = reader;
+        } else {
+            String defaults = defaultConfigYaml(role, defaultId, defaultPort, defaultCommand);
+            YamlDocument document = YamlDocument.create(
+                file.toFile(),
+                new ByteArrayInputStream(defaults.getBytes(StandardCharsets.UTF_8)),
+                GeneralSettings.DEFAULT,
+                LoaderSettings.builder().setAutoUpdate(true).build(),
+                DumperSettings.DEFAULT,
+                UpdaterSettings.builder()
+                    .setVersioning(new BasicVersioning("config_version"))
+                    .setKeepAll(true)
+                    .build()
+            );
+            readConfig = () -> {
+                document.reload();
+                return toProperties(document);
+            };
         }
-        readConfig = reader != null ? reader : () -> {
-            Properties properties = new Properties();
-            try (var source = Files.newBufferedReader(file)) {
-                properties.load(source);
-            }
-            return properties;
-        };
         Properties config = readConfig.load();
         id = SecureChannel.nodeId(config.getProperty("node.id", defaultId));
         settings = loadSettings(config, managedSettings());
@@ -111,8 +116,8 @@ public final class EndpointHost implements AutoCloseable {
         var address = InetAddress.getByName(config.getProperty("transport.host", "127.0.0.1"));
         int port = Integer.parseInt(config.getProperty("transport.port", String.valueOf(defaultPort)));
         String path = config.getProperty("transport.path", "/astrbot");
-        if (!address.isLoopbackAddress() || port < 1 || port > 65535 || !path.matches("/[A-Za-z0-9/_-]{1,127}")) {
-            throw new IllegalArgumentException("Expected a loopback WebSocket address, port and path");
+        if (port < 1 || port > 65535 || !path.matches("/[A-Za-z0-9/_-]{1,127}")) {
+            throw new IllegalArgumentException("Expected a valid WebSocket port and path");
         }
         AdapterServer.Backends backends = null;
         if (role.equals("velocity")) {
@@ -131,7 +136,7 @@ public final class EndpointHost implements AutoCloseable {
     }
 
     private List<String> capabilities() {
-        var capabilities = new ArrayList<>(List.of("server.status", "player.list", "player.detail", "player.bind",
+        var capabilities = new ArrayList<>(List.of("server.status", "player.list", "player.detail",
             "chat.send", "command.run", "log.query"));
         if (role.equals("velocity")) {
             capabilities.add("server.list");
@@ -153,9 +158,18 @@ public final class EndpointHost implements AutoCloseable {
         if (flag(config, "backend.allow_config", false) && !config.getProperty("backend.url", "").isBlank()) {
             config.putAll(managed);
         }
+        String rawTriggers = config.getProperty("ai.group_triggers", "@");
+        List<String> triggers = Arrays.stream(rawTriggers.split("\n"))
+            .filter(item -> !item.isEmpty())
+            .toList();
         return new Settings(config, config.getProperty("node.name", id), config.getProperty("chat.prefix", "*"),
             flag(config, "features.chat", true), flag(config, "features.ai", true), flag(config, "features.player_events", true),
-            flag(config, "commands.enabled", false) ? commandRoots(config.getProperty("commands.allow", defaultCommand)) : Set.of());
+            flag(config, "commands.enabled", false) ? commandRoots(config.getProperty("commands.allow", defaultCommand)) : Set.of(),
+            config.getProperty("ai.name", DEFAULT_AI_NAME),
+            triggers,
+            config.getProperty("ai.group_reply_format", DEFAULT_GROUP_REPLY),
+            config.getProperty("ai.private_echo_format", DEFAULT_PRIVATE_ECHO),
+            config.getProperty("ai.private_reply_format", DEFAULT_PRIVATE_REPLY));
     }
 
     public Settings settings() {
@@ -333,6 +347,82 @@ public final class EndpointHost implements AutoCloseable {
         }
     }
 
+    public synchronized List<String> complete(String[] args, boolean admin) {
+        return complete(args, admin, List.of());
+    }
+
+    public synchronized List<String> complete(String[] args, boolean admin, List<String> backends) {
+        if (!admin) {
+            return List.of();
+        }
+        String[] tokens = args == null || args.length == 0 ? new String[]{""} : args;
+        String prefix = tokens[tokens.length - 1].toLowerCase(Locale.ROOT);
+        List<String> candidates = new ArrayList<>();
+        if (tokens.length == 1) {
+            candidates.add("status");
+            candidates.add("connections");
+            candidates.add("reload");
+            if (trust != null) {
+                candidates.add("pair");
+                candidates.add("trust");
+            }
+            if (role.equals("velocity")) {
+                candidates.add("config");
+            }
+        } else if (trust != null && tokens[0].equals("pair")) {
+            if (tokens.length == 2) {
+                candidates.add("create");
+                candidates.add("revoke");
+            } else if (tokens.length == 3 && tokens[1].equals("create")) {
+                candidates.add("astrbot");
+                if (backendTrust != null) {
+                    candidates.add("backend");
+                }
+            } else if (tokens.length == 3 && tokens[1].equals("revoke")) {
+                candidates.addAll(trust.pairingIds());
+                if (backendTrust != null) {
+                    candidates.addAll(backendTrust.pairingIds());
+                }
+            } else if (tokens.length == 4 && tokens[1].equals("create") && tokens[2].equals("backend") && backendTrust != null) {
+                candidates.addAll(backends);
+            }
+        } else if (trust != null && tokens[0].equals("trust")) {
+            if (tokens.length == 2) {
+                candidates.add("list");
+                candidates.add("revoke");
+            } else if (tokens.length == 3 && tokens[1].equals("revoke")) {
+                candidates.add("astrbot");
+                if (backendTrust != null) {
+                    candidates.add("backend");
+                }
+            } else if (tokens.length == 4 && tokens[1].equals("revoke")) {
+                if (tokens[2].equals("astrbot")) {
+                    candidates.addAll(trust.clients());
+                } else if (tokens[2].equals("backend") && backendTrust != null) {
+                    candidates.addAll(backendTrust.clients());
+                }
+            }
+        } else if (role.equals("velocity") && tokens[0].equals("config")) {
+            if (tokens.length == 2) {
+                candidates.add("set");
+                candidates.add("reset");
+            } else if (tokens.length == 3 && (tokens[1].equals("set") || tokens[1].equals("reset"))) {
+                candidates.addAll(backends);
+            } else if (tokens.length == 4 && (tokens[1].equals("set") || tokens[1].equals("reset"))) {
+                candidates.addAll(List.of("node.name", "features.offline_players", "features.log_query",
+                    "commands.enabled", "commands.allow"));
+            } else if (tokens.length == 5 && tokens[1].equals("set")
+                    && Set.of("features.offline_players", "features.log_query", "commands.enabled").contains(tokens[3])) {
+                candidates.add("true");
+                candidates.add("false");
+            }
+        }
+        return candidates.stream()
+            .distinct()
+            .filter(item -> item.toLowerCase(Locale.ROOT).startsWith(prefix))
+            .toList();
+    }
+
     private TrustStore trustFor(String peerRole) {
         if (peerRole.equals("astrbot")) {
             return trust;
@@ -343,7 +433,56 @@ public final class EndpointHost implements AutoCloseable {
         throw new IllegalArgumentException("Unsupported peer role");
     }
 
-    public String message(JsonObject data) {
+    public FormattedMessage privateEcho(String player, String text) {
+        Settings current = settings;
+        return new FormattedMessage(current.aiPrivateEchoFormat(),
+            Map.of("ai_name", current.aiName(), "player", player, "message", text));
+    }
+
+    public String formatPrivateEcho(String player, String text) {
+        return privateEcho(player, text).plain();
+    }
+
+    public void publishChat(JsonObject data, String rawMessage) {
+        if (backendMode() || rawMessage == null) {
+            return;
+        }
+        Settings current = settings;
+        if (!current.chat() && !current.ai()) {
+            return;
+        }
+        boolean bridge = current.chat() && (current.prefix().isEmpty() || rawMessage.startsWith(current.prefix()));
+        String bridgeText = bridge ? rawMessage.substring(current.prefix().length()).strip() : "";
+        if (bridge && bridgeText.isEmpty()) {
+            bridge = false;
+        }
+        boolean wake = false;
+        String chatText = bridge ? bridgeText : rawMessage.strip();
+        if (current.ai()) {
+            for (String trigger : current.aiGroupTriggers()) {
+                if (!trigger.isEmpty() && rawMessage.startsWith(trigger)) {
+                    String stripped = rawMessage.substring(trigger.length()).strip();
+                    if (!stripped.isEmpty()) {
+                        wake = true;
+                        chatText = stripped;
+                    }
+                    break;
+                }
+            }
+        }
+        if (!bridge && (!current.ai() || chatText.isEmpty())) {
+            return;
+        }
+        data.addProperty("text", limit(chatText, 1500));
+        data.addProperty("bridge", bridge);
+        if (bridge) {
+            data.addProperty("bridge_text", limit(bridgeText, 1500));
+        }
+        data.addProperty("wake", wake);
+        publish("chat.message", data);
+    }
+
+    public FormattedMessage chatMessage(JsonObject data) {
         String message = SecureChannel.text(data, "text", 1500);
         if (message.isBlank()) {
             throw new IllegalArgumentException("Empty chat message");
@@ -355,20 +494,37 @@ public final class EndpointHost implements AutoCloseable {
                 if (!current.ai()) {
                     throw new RequestFailure("disabled", "AI chat is disabled");
                 }
-                yield "[AI] " + message;
+                String template = recipient.isEmpty() ? current.aiGroupReplyFormat() : current.aiPrivateReplyFormat();
+                yield new FormattedMessage(template,
+                    Map.of("ai_name", current.aiName(), "player", "", "message", message));
             }
             case "bridge" -> {
                 if (!current.chat() || !recipient.isEmpty()) {
                     throw new RequestFailure("disabled", "Chat bridge is disabled or target is invalid");
                 }
-                var fields = Map.of("{platform}", SecureChannel.text(data, "platform", 40),
-                    "{sender}", SecureChannel.text(data, "sender", 80), "{message}", message);
-                yield CHAT_FIELD
-                    .matcher(current.property("chat.incoming_format", "[{platform}] {sender}: {message}"))
-                    .replaceAll(match -> java.util.regex.Matcher.quoteReplacement(fields.get(match.group())));
+                String template = current.property("chat.incoming_format", "[{platform}] {sender}: {message}");
+                yield new FormattedMessage(template, Map.of(
+                    "platform", SecureChannel.text(data, "platform", 40),
+                    "sender", SecureChannel.text(data, "sender", 80),
+                    "message", message
+                ));
             }
             default -> throw new IllegalArgumentException("Unknown chat kind");
         };
+    }
+
+    public String message(JsonObject data) {
+        return chatMessage(data).plain();
+    }
+
+    public record FormattedMessage(String template, Map<String, String> values) {
+        public String plain() {
+            var matcher = Pattern.compile("\\{(platform|sender|ai_name|player|message)\\}").matcher(template);
+            return matcher.replaceAll(match -> {
+                String value = values.get(match.group(1));
+                return java.util.regex.Matcher.quoteReplacement(value == null ? match.group() : value);
+            });
+        }
     }
 
     public CompletionStage<JsonObject> runCommand(String client, String requestId, JsonObject data,
@@ -422,6 +578,127 @@ public final class EndpointHost implements AutoCloseable {
         return result;
     }
 
+    private static String defaultConfigYaml(String role, String defaultId, int defaultPort, String defaultCommand) {
+        if (role.equals("velocity")) {
+            return """
+                config_version: 1
+                node:
+                  id: %s
+                  name: Velocity
+                transport:
+                  listen:
+                    host: 127.0.0.1
+                    port: %d
+                    astrbot_path: /astrbot
+                    backend_path: /backend
+                features:
+                  chat: true
+                  ai: true
+                  player_events: true
+                  offline_players: true
+                  log_query: false
+                chat:
+                  game_to_group_prefix: "*"
+                  incoming_format: "[{platform}] {sender}: {message}"
+                ai:
+                  name: "AI"
+                  group_triggers:
+                    - "@"
+                  group_reply_format: "<{ai_name}> {message}"
+                  private_echo_format: "[AI私聊] <{player}> {message}"
+                  private_reply_format: "[AI私聊] <{ai_name}> {message}"
+                commands:
+                  remote:
+                    enabled: false
+                    allow:
+                      - %s
+                # Optional per-backend native fallback (Query / Management / RCON):
+                # backends:
+                #   survival:
+                #     query:
+                #       port: 25565
+                #     management:
+                #       url: "ws://127.0.0.1:25576"
+                #       secret: ""
+                #     command_source: adapter
+                #     rcon:
+                #       port: 25575
+                #       password: ""
+                #       allow:
+                #         - list
+                #         - time
+                """.formatted(defaultId, defaultPort, defaultCommand);
+        }
+        return """
+            config_version: 1
+            node:
+              id: %s
+              name: %s
+            transport:
+              listen:
+                host: 127.0.0.1
+                port: %d
+                astrbot_path: /astrbot
+            features:
+              chat: true
+              ai: true
+              player_events: true
+              offline_players: true
+              log_query: false
+            backend:
+              url: ""
+              proxy_id: ""
+              pairing_id: ""
+              pairing_code: ""
+              allow_config: false
+            chat:
+              game_to_group_prefix: "*"
+              incoming_format: "[{platform}] {sender}: {message}"
+            ai:
+              name: "AI"
+              group_triggers:
+                - "@"
+              group_reply_format: "<{ai_name}> {message}"
+              private_echo_format: "[AI私聊] <{player}> {message}"
+              private_reply_format: "[AI私聊] <{ai_name}> {message}"
+            commands:
+              remote:
+                enabled: false
+                allow:
+                  - %s
+            """.formatted(defaultId, defaultId, defaultPort, defaultCommand);
+    }
+
+    private static Properties toProperties(YamlDocument document) {
+        Properties properties = new Properties();
+        document.getStringRouteMappedValues(true).forEach((key, value) -> {
+            if (value instanceof List<?> list) {
+                String delimiter = key.equals("ai.group_triggers") ? "\n" : ",";
+                String joined = list.stream()
+                    .filter(item -> item instanceof String || item instanceof Boolean || item instanceof Number)
+                    .map(Object::toString)
+                    .collect(Collectors.joining(delimiter));
+                properties.setProperty(key, joined);
+            } else if (value instanceof String || value instanceof Boolean || value instanceof Number) {
+                properties.setProperty(key, value.toString());
+            }
+        });
+        Map.of(
+            "transport.host", "transport.listen.host",
+            "transport.port", "transport.listen.port",
+            "transport.path", "transport.listen.astrbot_path",
+            "transport.backend_path", "transport.listen.backend_path",
+            "chat.prefix", "chat.game_to_group_prefix",
+            "commands.enabled", "commands.remote.enabled",
+            "commands.allow", "commands.remote.allow"
+        ).forEach((target, sourceKey) -> {
+            if (properties.containsKey(sourceKey)) {
+                properties.setProperty(target, properties.getProperty(sourceKey));
+            }
+        });
+        return properties;
+    }
+
     private static boolean flag(Properties config, String key, boolean fallback) {
         return Boolean.parseBoolean(config.getProperty(key, Boolean.toString(fallback)));
     }
@@ -432,7 +709,8 @@ public final class EndpointHost implements AutoCloseable {
     }
 
     public record Settings(Properties properties, String name, String prefix, boolean chat, boolean ai, boolean events,
-                           Set<String> commands) {
+                           Set<String> commands, String aiName, List<String> aiGroupTriggers,
+                           String aiGroupReplyFormat, String aiPrivateEchoFormat, String aiPrivateReplyFormat) {
         public String property(String key, String fallback) {
             return properties.getProperty(key, fallback);
         }
@@ -459,6 +737,21 @@ public final class EndpointHost implements AutoCloseable {
     public static String limit(String value, int max) {
         int count = value.codePointCount(0, value.length());
         return count <= max ? value : value.substring(0, value.offsetByCodePoints(0, max));
+    }
+
+    public static String readServerIcon() {
+        Path icon = Path.of("server-icon.png");
+        if (!Files.isRegularFile(icon)) {
+            return null;
+        }
+        try {
+            if (Files.size(icon) > 24_000) {
+                return null;
+            }
+            return "data:image/png;base64," + Base64.getEncoder().encodeToString(Files.readAllBytes(icon));
+        } catch (IOException ignored) {
+            return null;
+        }
     }
 
     public static void skin(JsonObject player, String url) {

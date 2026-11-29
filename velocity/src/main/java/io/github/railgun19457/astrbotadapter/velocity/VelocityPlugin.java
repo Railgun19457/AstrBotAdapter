@@ -21,6 +21,9 @@ import io.github.railgun19457.astrbotadapter.common.EndpointHost;
 import io.github.railgun19457.astrbotadapter.protocol.SecureChannel;
 import io.github.railgun19457.astrbotadapter.transport.AdapterServer.RequestFailure;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.minimessage.MiniMessage;
+import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
+import net.kyori.adventure.text.minimessage.tag.resolver.TagResolver;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
 import java.nio.file.Path;
@@ -46,6 +49,7 @@ import static io.github.railgun19457.astrbotadapter.common.EndpointHost.*;
 public final class VelocityPlugin {
     private static final Logger LOGGER = Logger.getLogger("AstrBotAdapter.Velocity");
     private static final PlainTextComponentSerializer TEXT = PlainTextComponentSerializer.plainText();
+    private static final MiniMessage MINI = MiniMessage.miniMessage();
     private final ProxyServer proxy;
     private final Path directory;
     private final Map<UUID, String> lastServer = new ConcurrentHashMap<>();
@@ -65,7 +69,15 @@ public final class VelocityPlugin {
                 name -> proxy.getServer(name).filter(server -> serverId(server).equals(name)).isPresent());
             host.start();
             var commands = proxy.getCommandManager();
-            commands.register(commands.metaBuilder("astrbot").plugin(this).build(), (SimpleCommand) this::onCommand);
+            commands.register(commands.metaBuilder("astrbot").plugin(this).build(), new SimpleCommand() {
+                @Override public void execute(Invocation invocation) {
+                    onCommand(invocation);
+                }
+                @Override public List<String> suggest(Invocation invocation) {
+                    return onSuggest(invocation);
+                }
+            });
+            commands.register(commands.metaBuilder("ai").plugin(this).build(), (SimpleCommand) this::onAiCommand);
         } catch (Exception failure) {
             LOGGER.log(Level.SEVERE, "Cannot initialize AstrBotAdapter", failure);
         }
@@ -295,11 +307,37 @@ public final class VelocityPlugin {
         ));
         if (assets) {
             proxy.getConfiguration().getFavicon().ifPresent(icon -> appendIcon(summary, icon));
+            if (!summary.has("icon")) {
+                String fallbackIcon = readServerIcon();
+                if (fallbackIcon != null && fallbackIcon.length() <= 32_768) {
+                    summary.addProperty("icon", fallbackIcon);
+                }
+            }
         }
-        List<CompletableFuture<JsonObject>> pings = selected.stream().map(server -> backendStatus(server, client, id, new JsonObject())).toList();
+        JsonObject childRequest = assets ? object(Map.of("include_assets", true)) : new JsonObject();
+        List<CompletableFuture<JsonObject>> pings = selected.stream().map(server -> backendStatus(server, client, id, childRequest)).toList();
         return CompletableFuture.allOf(pings.toArray(CompletableFuture[]::new)).thenApply(ignored -> {
             var array = new com.google.gson.JsonArray();
-            pings.forEach(result -> array.add(result.join()));
+            int iconBudget = summary.has("icon") ? 28_000 - summary.get("icon").getAsString().length() : 28_000;
+            for (var result : pings) {
+                JsonObject child = result.join();
+                if (assets && child.has("icon")) {
+                    String childIcon = child.get("icon").getAsString();
+                    if (!summary.has("icon") && childIcon.length() <= 32_768) {
+                        summary.addProperty("icon", childIcon);
+                        iconBudget = Math.max(0, 28_000 - childIcon.length());
+                    }
+                    if (summary.has("icon") && childIcon.equals(summary.get("icon").getAsString())) {
+                        child.remove("icon");
+                        child.addProperty("same_icon", true);
+                    } else if (childIcon.length() <= iconBudget) {
+                        iconBudget -= childIcon.length();
+                    } else {
+                        child.remove("icon");
+                    }
+                }
+                array.add(child);
+            }
             summary.add("servers", array);
             return summary;
         });
@@ -371,20 +409,17 @@ public final class VelocityPlugin {
 
     private JsonObject deliver(JsonObject data) {
         String destination = target(data);
-        if (destination.isEmpty() && !"bridge".equals(SecureChannel.text(data, "kind", 16))) {
-            throw new RequestFailure("target_required", "Select a backend server for chat delivery");
-        }
-        var recipients = players(data);
-        Component message = Component.text(host.message(data));
+        Component message = render(host.chatMessage(data));
         String id = SecureChannel.text(data, "player", 36);
         if (!id.isEmpty()) {
             UUID uuid = UUID.fromString(id);
-            var player = recipients.stream().filter(value -> value.getUniqueId().equals(uuid)
-                && currentServer(value).equals(destination)).findFirst()
-                .orElseThrow(() -> new RequestFailure("player_offline", "Player is no longer on this backend"));
+            var player = proxy.getPlayer(uuid)
+                .filter(value -> destination.isEmpty() || currentServer(value).equals(destination))
+                .orElseThrow(() -> new RequestFailure("player_offline", "Player is no longer online"));
             player.sendMessage(message);
             return object(Map.of("delivered", 1));
         }
+        var recipients = destination.isEmpty() ? proxy.getAllPlayers() : players(data);
         List<Player> current = recipients.stream().filter(player -> {
             String server = currentServer(player);
             return destination.isEmpty() ? !server.isEmpty() : destination.equals(server);
@@ -417,15 +452,10 @@ public final class VelocityPlugin {
     @Subscribe(order = PostOrder.LAST)
     public void chat(PlayerChatEvent event) {
         var active = host;
-        if (active == null) {
+        if (active == null || !event.getResult().isAllowed()) {
             return;
         }
-        var settings = active.settings();
-        if (settings.chat() && event.getResult().isAllowed() && event.getMessage().startsWith(settings.prefix())) {
-            var data = playerData(event.getPlayer(), false, false);
-            data.addProperty("text", limit(event.getMessage().substring(settings.prefix().length()).strip(), 1500));
-            active.publish("chat.message", data);
-        }
+        active.publishChat(playerData(event.getPlayer(), false, false), event.getMessage());
     }
 
     @Subscribe
@@ -453,6 +483,31 @@ public final class VelocityPlugin {
         }
     }
 
+    private void onAiCommand(SimpleCommand.Invocation invocation) {
+        var active = host;
+        var source = invocation.source();
+        if (active == null) {
+            source.sendMessage(Component.text("AstrBotAdapter is offline"));
+            return;
+        }
+        if (!(source instanceof Player player)) {
+            source.sendMessage(Component.text("Only players can use /ai"));
+            return;
+        }
+        String text = String.join(" ", invocation.arguments()).strip();
+        if (!active.settings().ai() || text.isEmpty() || currentServer(player).isEmpty()) {
+            source.sendMessage(Component.text("Usage: /ai <message>"));
+        } else if (active.connections() == 0) {
+            source.sendMessage(Component.text("AstrBot is not connected"));
+        } else {
+            String trimmed = limit(text, 1500);
+            player.sendMessage(render(active.privateEcho(player.getUsername(), trimmed)));
+            var data = playerData(player, false, false);
+            data.addProperty("text", trimmed);
+            active.publish("ai.request", data);
+        }
+    }
+
     private void onCommand(SimpleCommand.Invocation invocation) {
         var active = host;
         var source = invocation.source();
@@ -461,37 +516,12 @@ public final class VelocityPlugin {
             source.sendMessage(Component.text("AstrBotAdapter is offline"));
             return;
         }
-        if (source instanceof Player player && args.length > 0) {
-            if (args[0].equals("ai") || args[0].equals("ai-public")) {
-                boolean publicly = args[0].equals("ai-public");
-                String text = String.join(" ", Arrays.copyOfRange(args, 1, args.length)).strip();
-                if (!active.settings().ai() || text.isEmpty() || currentServer(player).isEmpty()
-                    || publicly && !player.hasPermission("astrbot.ai.public")) {
-                    source.sendMessage(Component.text("Usage or permission: /astrbot ai <message>"));
-                } else if (active.connections() == 0) {
-                    source.sendMessage(Component.text("AstrBot is not connected"));
-                } else {
-                    var data = playerData(player, false, false);
-                    data.addProperty("text", limit(text, 1500));
-                    data.addProperty("public", publicly);
-                    active.publish("ai.request", data);
-                }
-                return;
-            }
-            if (args[0].equals("bind")) {
-                if (args.length == 2 && args[1].matches("[A-Z2-7]{8}") && active.connections() > 0) {
-                    var data = playerData(player, false, false);
-                    data.addProperty("code", args[1]);
-                    active.publish("player.bind", data);
-                    source.sendMessage(Component.text("Binding submitted to AstrBot"));
-                } else {
-                    source.sendMessage(Component.text("Usage: /astrbot bind <code> (AstrBot must be connected)"));
-                }
-                return;
-            }
-        }
         boolean admin = !(source instanceof Player) || source.hasPermission("astrbot.admin");
-        if (admin && args.length >= 1 && args[0].equals("config")) {
+        if (!admin) {
+            source.sendMessage(Component.text("No permission"));
+            return;
+        }
+        if (args.length >= 1 && args[0].equals("config")) {
             boolean set = args.length >= 5 && args[1].equals("set");
             boolean reset = args.length == 4 && args[1].equals("reset");
             if ((!set && !reset) || proxy.getServer(args[2]).isEmpty()) {
@@ -509,6 +539,28 @@ public final class VelocityPlugin {
                 });
             return;
         }
-        source.sendMessage(Component.text(admin ? active.admin(args) : "/astrbot ai <message> | /astrbot bind <code>"));
+        source.sendMessage(Component.text(active.admin(args)));
+    }
+
+    private static Component render(EndpointHost.FormattedMessage formatted) {
+        String template = formatted.template();
+        List<TagResolver> resolvers = new ArrayList<>();
+        for (var entry : formatted.values().entrySet()) {
+            String key = entry.getKey();
+            template = template.replace("{" + key + "}", "<" + key + ">");
+            resolvers.add(Placeholder.unparsed(key, entry.getValue()));
+        }
+        return MINI.deserialize(template, TagResolver.resolver(resolvers));
+    }
+
+    private List<String> onSuggest(SimpleCommand.Invocation invocation) {
+        var active = host;
+        if (active == null) {
+            return List.of();
+        }
+        var source = invocation.source();
+        boolean admin = !(source instanceof Player) || source.hasPermission("astrbot.admin");
+        List<String> backends = proxy.getAllServers().stream().map(this::serverId).sorted().toList();
+        return active.complete(invocation.arguments(), admin, backends);
     }
 }

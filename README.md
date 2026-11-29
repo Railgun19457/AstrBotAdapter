@@ -1,60 +1,166 @@
 # AstrBotAdapter
 
-连接 Minecraft 服务器与 AstrBot 的服务端插件。
+连接 Minecraft 服务端与 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的多平台适配器插件（v3），配合 [astrbot_plugin_minecraft_adapter](https://github.com/Railgun19457/astrbot_plugin_minecraft_adapter) 提供跨平台聊天互通、服务器与玩家查询、游戏内 AI 聊天及受控远程指令执行。
 
-`v3_2` 支持 Paper、Folia、Fabric 独立服和 Velocity 群组服。用 JDK 25 与 Gradle 9.5 以上版本运行 `gradle build` 构建三个 JAR。
+![:name](https://count.getloli.com/@astrbot_adapter?name=astrbot_adapter&theme=minecraft&padding=6&offset=0&align=top&scale=1&pixelated=1&darkmode=auto)
 
-| 平台 | 基线 | 安装位置 | 首次生成的配置 |
-| --- | --- | --- | --- |
-| Paper / Folia | Paper 1.21.11、26.1.2，Folia 1.21.11 | `build/libs/AstrBotAdapter-Paper-3.0.0-SNAPSHOT.jar` 放入游戏服 `plugins/` | `plugins/AstrBotAdapter/config.yml` |
-| Fabric | Minecraft 26.1.2，Java 25，Loader 0.19.3，Fabric API 0.155.2+26.1.2 | `fabric/build/libs/AstrBotAdapter-Fabric-3.0.0-SNAPSHOT.jar` 和 Fabric API 放入游戏服 `mods/` | `config/astrbotadapter/config.properties` |
-| Velocity | 4.3.0，Java 25 | `velocity/build/libs/AstrBotAdapter-Velocity-3.0.0-SNAPSHOT.jar` 放入代理的 `plugins/` | `plugins/astrbotadapter/config.properties` |
+## 核心特性
 
-首次启动后，在对应配置中设置 `node.id` 和监听端口。监听默认为 `127.0.0.1:8765`，路径为 `/astrbot`。同机安装多个实例时，各自使用不同端口。跨机器接入时，用反向代理将 `wss://` 连接转发至此监听地址。
+- **多平台支持**：单仓库构建 **Paper / Folia**、**Velocity**、**Fabric** 三个服务端产物。
+- **内建端到端加密协议**：基于单条 WebSocket 连接实现 Ed25519 身份认证、一次性配对钉扎、X25519 前向保密密钥交换与 AES-256-GCM 帧加密（支持 `ws://` 直连或 `wss://` 反向代理）。
+- **Velocity 群组服协作**：单装 Velocity 即可自动发现子服并提供状态/名单/消息互通；配对子服适配器后，支持按子服查询 TPS/MSPT、详细玩家数据、离线快照、日志与控制台指令，并可选 Query / Management API / RCON 原生回退。
+- **游戏内 AI 群聊与私聊**：公屏聊天全量同步至 AstrBot 群聊会话（支持 MC 侧触发词与 AstrBot 触发词），玩家可通过 `/ai <消息>` 进行私聊并在本地回显，消息格式与 AI 名称均支持 MiniMessage 自定义。
+- **YAML 自动升级配置**：使用 BoostedYAML 管理 `config.yml`，后续版本新增配置项时自动补全并保留用户注释与自定义段；管理指令 `/astrbot` 全程支持 Tab 补全。
 
-运行 `astrbot pair create astrbot astrbot-main`，把控制台返回的配对 ID 和配对码填入 AstrBot 的「独立服」或「Velocity 群组服」模板。末尾的 `astrbot-main` 应与 AstrBot 的 `client_id` 一致。配对码有效期为 10 分钟。
+## 下载与安装
 
-游戏内默认使用 `*消息` 转发到外部会话。玩家用 `/astrbot ai <问题>` 私聊，也可按权限使用 `/astrbot ai-public <问题>` 公开回复。游戏账号验证使用 `/astrbot bind <验证码>`。
+从 GitHub Releases 下载对应平台的 JAR 并放入相应目录（各平台具体兼容的 Minecraft 与 Java 版本见对应 Release 说明），首次启动服务端后会自动生成配置文件：
 
-`/astrbot status` 查看运行模式与连接状态，`/astrbot connections` 列出已认证节点及公钥指纹，`/astrbot trust list` 列出信任节点，`/astrbot trust revoke astrbot <client-id>` 撤销信任并断开对应连接。`/astrbot reload` 重载运行时配置。改节点 ID、绑定端口、路径或上游地址后需重启。远程指令默认关闭。Paper/Folia 使用 `commands.remote.enabled` 和 `commands.remote.allow`，Fabric/Velocity 使用 `commands.enabled` 和逗号分隔的 `commands.allow`。
+| 平台 | 安装目录 | 配置文件路径 |
+| --- | --- | --- |
+| **Paper / Folia** | `AstrBotAdapter-Paper-*.jar` → `plugins/` | `plugins/AstrBotAdapter/config.yml` |
+| **Velocity** | `AstrBotAdapter-Velocity-*.jar` → `plugins/` | `plugins/astrbotadapter/config.yml` |
+| **Fabric** | `AstrBotAdapter-Fabric-*.jar` + Fabric API → `mods/` | `config/astrbotadapter/config.yml` |
 
-### Velocity 群组服
+## 快速开始
 
-单装 Velocity 时自动发现已注册子服。游戏端口 Ping 提供可达性、版本、MOTD 和容量。代理提供经过该入口的名单、延迟、所在子服、上下线和换服通知，以及消息转发。指定代理 ID 执行代理自己的命令。
+### 1. 独立服接入（Paper / Folia / Fabric）
 
-需要子服控制台、性能指标、世界或坐标时，在 Velocity 控制台运行 `astrbot pair create backend <注册名>`，将配对结果写进同名子服配置。Paper/Folia 的 `config.yml` 用下面的结构。Fabric 在 `config.properties` 中使用对应的 `backend.url`、`backend.proxy_id`、`backend.pairing_id`、`backend.pairing_code` 和 `backend.allow_config`。
+1. 将对应 JAR 放入 `plugins/` 或 `mods/` 并启动一次服务器生成 `config.yml`。
+2. 在 `config.yml` 中确认 `node.id`、`transport.listen.host`（默认 `127.0.0.1`，跨容器/跨机可设为 `0.0.0.0`）和 `transport.listen.port`（默认 `8765`）。同机部署多个实例请分配不同端口。
+3. 在 MC 控制台运行配对指令（末尾 ID 需与 AstrBot 插件配置中的 `client_id` 一致，默认 `astrbot-main`）：
+   ```text
+   astrbot pair create astrbot astrbot-main
+   ```
+4. 将返回的 `pairing_id` 与 `code` 填入 AstrBot 插件的「独立服」模板并保存。配对码有效期 10 分钟，首次认证完成后双方自动保存 Ed25519 公钥，后续断线自动重连，无需再次配对。
+
+### 2. Velocity 群组服接入
+
+1. 在 Velocity 上安装插件，配置 `node.id`（例如 `Velocity`）与监听端口，按上述步骤运行 `astrbot pair create astrbot astrbot-main` 并配对到 AstrBot 的「Velocity 群组服」模板。
+2. 仅安装 Velocity 即可自动发现全部已注册子服，提供 Ping 状态、在线玩家、延迟、跨服聊天、游戏内 AI 与进退/换服通知。
+3. 若需要子服 TPS/MSPT、详细玩家属性、离线快照、日志查询或子服控制台指令，在 Velocity 控制台为每个子服签发配对码（`<子服名>` 须与 `velocity.toml` 注册名一致）：
+   ```text
+   astrbot pair create backend survival
+   ```
+4. 将配对结果写入对应子服的 `config.yml`：
+   ```yaml
+   node:
+     id: survival
+   backend:
+     url: "ws://127.0.0.1:8765/backend"
+     proxy_id: "Velocity"
+     pairing_id: "<Velocity 签发的配对 ID>"
+     pairing_code: "<Velocity 签发的一次性配对码>"
+     allow_config: false
+   ```
+   子服重启后会自动以 `backend` 模式反向连接到 Velocity 的 `/backend` 路径（与 `/astrbot` 共用监听端口）。认证成功后可清空配置中的 `pairing_id` / `pairing_code`；如需迁移到新代理，先按需撤销旧信任并删除子服目录内的 `upstream-keys/trusted.json`。
+
+## 配置文件说明（`config.yml`）
 
 ```yaml
+config_version: 1
 node:
-  id: survival
-backend:
-  url: ws://127.0.0.1:8765/backend
-  proxy_id: network
-  pairing_id: "<Velocity 签发的配对 ID>"
-  pairing_code: "<Velocity 签发的一次性配对码>"
-  allow_config: false
+  id: survival              # 节点唯一 ID（1-64 位字母、数字、_ 或 -）
+  name: Survival            # 展示名称
+transport:
+  listen:
+    host: 127.0.0.1         # 监听地址
+    port: 8765              # 监听端口
+    astrbot_path: /astrbot  # AstrBot 接入路径
+    # backend_path: /backend  # 仅 Velocity：子服接入路径
+features:
+  chat: true                # 外部群聊桥接
+  ai: true                  # 游戏内 AI（公屏触发与 /ai 私聊）
+  player_events: true       # 进服 / 退服 / 换服事件上报
+  offline_players: true     # 玩家离开时保存离线快照（供 player.detail 查询）
+  log_query: false          # 是否允许管理员远程查询 logs/latest.log
+backend:                    # 仅独立服作为 Velocity 子服时填写
+  url: ""
+  proxy_id: ""
+  pairing_id: ""
+  pairing_code: ""
+  allow_config: false       # 是否允许 Velocity 通过 /astrbot config 覆盖运行时配置
+chat:
+  game_to_group_prefix: "*" # 游戏发往外部群聊的前缀（留空则全量转发）
+  incoming_format: "[{platform}] {sender}: {message}"
+ai:
+  name: "AI"                # 游戏内显示的 AI 名称
+  group_triggers:           # 公屏触发 AI 回复的前缀列表
+    - "@"
+  group_reply_format: "<{ai_name}> {message}"
+  private_echo_format: "[AI私聊] <{player}> {message}"
+  private_reply_format: "[AI私聊] <{ai_name}> {message}"
+commands:
+  remote:
+    enabled: false          # 远程指令总开关（默认关闭）
+    allow:                  # 服务端允许远程执行的指令根名白名单
+      - list
 ```
 
-Velocity 的 `/backend` 和 `/astrbot` 共用监听端口。跨机器时，为两个路径配置 `wss://` 反向代理。子服连上后可去掉配对 ID 和配对码。需要配对到新的代理时，先按需撤销旧信任，并移走该子服的 `upstream-keys/trusted.json`。群组服的聊天、AI、绑定和会话通知由代理负责。子服即使零在线也可查询和执行指令。查询遇到适配器断连时回退到可用的原生查询。
+> Paper / Folia / Velocity 的聊天与 AI 模板原生支持 [MiniMessage](https://docs.advntr.dev/minimessage/format.html) 富文本格式（如 `<aqua>[AI私聊]</aqua> <<light_purple>{ai_name}</light_purple>> {message}`、`<gradient:aqua:blue>...</gradient>`、`<#55ffff>...`；占位符既可写 `{player}` 也可写 `<player>`，且玩家/AI 消息正文自动做防注入转义）。修改 `node.id`、监听地址/端口/路径或 `backend.url` 需重启服务端；其余项运行 `/astrbot reload` 即刻生效。
 
-每个子服也可选配原生端口。在 Velocity 的 `config.properties` 中填写与该子服对应的设置。Query 和 RCON 使用 Velocity 注册的子服地址。跨机器的 RCON 使用私网地址，Minecraft 管理接口使用 `wss://`，同机可使用环回 `ws://`。
+### Velocity 子服原生回退配置（可选）
 
-```properties
-backends.survival.query.port=25565
-backends.survival.management.url=ws://127.0.0.1:25576
-backends.survival.management.secret=<服务端配置的管理接口密钥>
-backends.survival.command_source=rcon
-backends.survival.rcon.port=25575
-backends.survival.rcon.password=<服务端配置的 RCON 密码>
-backends.survival.rcon.allow=list,time
+在 Velocity 的 `config.yml` 中，可为任意未装子服适配器或需 RCON 回退的子服配置 `backends.<子服名>`（主机地址自动沿用 `velocity.toml` 中注册的地址）：
+
+```yaml
+backends:
+  survival:
+    query:
+      port: 25565
+    management:
+      url: "ws://127.0.0.1:25576"
+      secret: "<官方管理接口密钥>"
+    command_source: adapter # adapter（默认）或 rcon
+    rcon:
+      port: 25575
+      password: "<RCON 密码>"
+      allow:
+        - list
+        - time
 ```
 
-UDP Query 补充服务器信息和名字名单。官方管理接口通过 `rpc.discover` 确定状态与玩家名单能力。RCON 提供控制台文本输出。`command_source` 默认是 `adapter`，设为 `rcon` 时使用该子服的 `rcon.allow`。执行结果未知时应先核实服务端状态。
+- **Query / Management API**：在子服适配器未连接时补充状态与在线名单；跨机使用官方管理接口时强制要求 `wss://`，本机环回允许 `ws://`。
+- **RCON**：当 `command_source: rcon` 时使用 `rcon.allow` 作为该子服指令白名单。
 
-子服启用 `backend.allow_config` 后，Velocity 管理员可用 `astrbot config set <子服> <设置> <值>` 写入运行时覆盖配置，或用 `astrbot config reset <子服> <设置>` 恢复本地值。支持 `node.name`、`features.offline_players`、`features.log_query`、`commands.enabled` 和 `commands.allow`，后者用逗号分隔。修改写入子服的 `managed-runtime.properties`。
+## 指令与权限
 
-Paper、Folia、Fabric 默认在玩家离开时保留一份快照，可以用 `features.offline_players` 关闭。Folia TPS/MSPT 显示已采集到的全局区域数据。日志查询需开启 `features.log_query`，限于 `logs/latest.log` 近期内容。
+| 指令 | 权限节点 | 默认权限 | 说明 |
+| --- | --- | --- | --- |
+| `/ai <消息>` | `astrbot.ai` | 所有玩家 | 与 AstrBot 进行游戏内 AI 私聊，本地回显提问并仅对本人展示回复 |
+| `/astrbot status` | `astrbot.admin` | OP / 控制台 | 查看运行模式、节点 ID 与已认证连接数 |
+| `/astrbot connections` | `astrbot.admin` | OP / 控制台 | 列出当前已认证连接及对方公钥 SHA-256 指纹 |
+| `/astrbot reload` | `astrbot.admin` | OP / 控制台 | 重载运行时配置（聊天格式、AI 配置、远程指令白名单等） |
+| `/astrbot pair create <astrbot\|backend> <node>` | `astrbot.admin` | OP / 控制台 | 生成有效期 10 分钟的一次性配对 ID 与配对码 |
+| `/astrbot pair revoke <pairing_id>` | `astrbot.admin` | OP / 控制台 | 撤销尚未消费的配对码 |
+| `/astrbot trust list` | `astrbot.admin` | OP / 控制台 | 列出所有已信任的 AstrBot 与子服节点 |
+| `/astrbot trust revoke <astrbot\|backend> <node>` | `astrbot.admin` | OP / 控制台 | 撤销节点信任并立即断开其活跃连接 |
+| `/astrbot config set <子服> <键> <值>` | `astrbot.admin` | OP / 控制台 | （仅 Velocity）远程覆盖启用 `backend.allow_config` 的子服运行时设置 |
+| `/astrbot config reset <子服> <键>` | `astrbot.admin` | OP / 控制台 | （仅 Velocity）恢复子服对应项的本地配置 |
 
-[AstrBot 端 Minecraft 适配器](https://github.com/Railgun19457/astrbot_plugin_minecraft_adapter)
+`/astrbot config` 支持的键：`node.name`、`features.offline_players`、`features.log_query`、`commands.enabled`、`commands.allow`（逗号分隔），覆盖值持久化在子服的 `managed-runtime.properties`。
 
-[更新日志](CHANGELOG.md) · [MIT 许可证](LICENSE)
+## 从源码构建
+
+需要 Gradle 9.5+：
+
+- **构建全部模块（Paper / Velocity / Fabric，需 JDK 25）**：
+  ```bash
+  gradle build
+  ```
+- **仅构建 Paper 与 Velocity（需 JDK 21+）**：
+  ```bash
+  gradle :test :jar :velocity:jar
+  ```
+
+构建产物输出位置：
+- Paper / Folia：`build/libs/AstrBotAdapter-Paper-*.jar`
+- Velocity：`velocity/build/libs/AstrBotAdapter-Velocity-*.jar`
+- Fabric：`fabric/build/libs/AstrBotAdapter-Fabric-*.jar`
+
+## 协议与相关项目
+
+- [v3 通信协议规范（`doc/protocol.md`）](doc/protocol.md)
+- [AstrBot 端插件（`astrbot_plugin_minecraft_adapter`）](https://github.com/Railgun19457/astrbot_plugin_minecraft_adapter)
+- [Forge 适配项目（`AstrBotAdapter_Forge`）](https://github.com/OMSociety/AstrBotAdapter_Forge)
+- [更新日志](CHANGELOG.md) · [MIT 许可证](LICENSE)

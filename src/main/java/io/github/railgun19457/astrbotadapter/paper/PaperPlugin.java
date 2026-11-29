@@ -7,13 +7,16 @@ import io.github.railgun19457.astrbotadapter.protocol.SecureChannel;
 import io.github.railgun19457.astrbotadapter.transport.AdapterServer.RequestFailure;
 import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.minimessage.MiniMessage;
+import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
+import net.kyori.adventure.text.minimessage.tag.resolver.TagResolver;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
+import org.bukkit.Keyed;
 import org.bukkit.Location;
+import org.bukkit.Statistic;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
-import org.bukkit.configuration.InvalidConfigurationException;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -26,10 +29,8 @@ import java.io.IOException;
 import java.net.URL;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
@@ -39,52 +40,25 @@ import java.util.regex.Pattern;
 public final class PaperPlugin extends JavaPlugin implements Listener {
     private static final Gson JSON = new Gson();
     private static final PlainTextComponentSerializer TEXT = PlainTextComponentSerializer.plainText();
+    private static final MiniMessage MINI = MiniMessage.miniMessage();
     private static final Pattern SKIN_PATH = Pattern.compile("/texture/([0-9a-f]{32,64})");
     private volatile EndpointHost host;
     private FoliaMetrics foliaMetrics;
 
     @Override
     public void onEnable() {
-        saveDefaultConfig();
         try {
             if (Bukkit.getName().equalsIgnoreCase("Folia")) {
                 foliaMetrics = FoliaMetrics.open(Bukkit.getServer().getClass().getClassLoader(), getLogger());
             }
             host = new EndpointHost(getDataFolder().toPath(), "standalone", "survival", 8765, getLogger(),
-                this::request, null, this::readSettings);
+                this::request, null);
             host.start();
             getServer().getPluginManager().registerEvents(this, this);
         } catch (IOException | GeneralSecurityException | RuntimeException exception) {
             getLogger().log(Level.SEVERE, "Cannot initialize AstrBotAdapter", exception);
             getServer().getPluginManager().disablePlugin(this);
         }
-    }
-
-    private Properties readSettings() throws IOException {
-        var yaml = new YamlConfiguration();
-        try {
-            yaml.load(getDataFolder().toPath().resolve("config.yml").toFile());
-        } catch (InvalidConfigurationException failure) {
-            throw new IOException("Invalid config.yml", failure);
-        }
-        var properties = new Properties();
-        yaml.getValues(true).forEach((key, value) -> {
-            if (value instanceof String || value instanceof Boolean || value instanceof Number) {
-                properties.setProperty(key, value.toString());
-            }
-        });
-        var aliases = Map.of("transport.host", "transport.listen.host", "transport.port", "transport.listen.port",
-            "transport.path", "transport.listen.astrbot_path", "chat.prefix", "chat.game_to_group_prefix",
-            "commands.enabled", "commands.remote.enabled");
-        aliases.forEach((target, source) -> {
-            if (properties.containsKey(source)) {
-                properties.setProperty(target, properties.getProperty(source));
-            }
-        });
-        if (yaml.isList("commands.remote.allow")) {
-            properties.setProperty("commands.allow", String.join(",", yaml.getStringList("commands.remote.allow")));
-        }
-        return properties;
     }
 
     @Override
@@ -154,6 +128,9 @@ public final class PaperPlugin extends JavaPlugin implements Listener {
         if (includeAssets) {
             var icon = Bukkit.getServerIcon();
             String image = icon == null ? null : icon.getData();
+            if (image == null || image.isBlank()) {
+                image = EndpointHost.readServerIcon();
+            }
             if (image != null && image.length() <= 32_768) {
                 response.addProperty("icon", image);
             }
@@ -194,6 +171,7 @@ public final class PaperPlugin extends JavaPlugin implements Listener {
             snapshot == null ? active.offlinePlayer(query, includeAssets, onlineRequired) : CompletableFuture.completedFuture(snapshot));
     }
 
+    @SuppressWarnings("deprecation")
     private JsonObject playerSnapshot(Player player, boolean includeAssets) {
         Location location = player.getLocation();
         JsonObject response = playerData(player);
@@ -201,6 +179,28 @@ public final class PaperPlugin extends JavaPlugin implements Listener {
         response.addProperty("world", player.getWorld().getName());
         response.addProperty("game_mode", player.getGameMode().name());
         response.addProperty("health", player.getHealth());
+        response.addProperty("max_health", player.getMaxHealth());
+        response.addProperty("food_level", player.getFoodLevel());
+        response.addProperty("saturation", player.getSaturation());
+        response.addProperty("level", player.getLevel());
+        response.addProperty("exp", player.getExp());
+        response.addProperty("is_op", player.isOp());
+        if (player.getFirstPlayed() > 0) {
+            response.addProperty("first_played", java.time.Instant.ofEpochMilli(player.getFirstPlayed()).toString());
+        }
+        try {
+            response.addProperty("play_time_seconds", player.getStatistic(Statistic.PLAY_ONE_MINUTE) / 20L);
+        } catch (RuntimeException ignored) {
+            // Statistic lookup is optional across server implementations.
+        }
+        try {
+            Object biome = location.getBlock().getBiome();
+            if (biome instanceof Keyed keyed) {
+                response.addProperty("biome", keyed.getKey().getKey());
+            }
+        } catch (RuntimeException ignored) {
+            // Biome lookup is optional across server implementations.
+        }
         response.add("position", JSON.toJsonTree(List.of(location.getX(), location.getY(), location.getZ())));
         return includeAssets ? withSkin(player, response) : response;
     }
@@ -224,7 +224,7 @@ public final class PaperPlugin extends JavaPlugin implements Listener {
 
     private CompletableFuture<JsonObject> deliver(EndpointHost active, JsonObject data) {
         String recipient = SecureChannel.text(data, "player", 36);
-        Component component = Component.text(active.message(data));
+        Component component = render(active.chatMessage(data));
         if (recipient.isEmpty()) {
             List<CompletableFuture<Boolean>> sends = List.copyOf(Bukkit.getOnlinePlayers()).stream()
                 .map(player -> sendToPlayer(player, component)).toList();
@@ -283,13 +283,7 @@ public final class PaperPlugin extends JavaPlugin implements Listener {
         if (active == null || active.backendMode()) {
             return;
         }
-        var settings = active.settings();
-        String content = TEXT.serialize(event.message());
-        if (settings.chat() && content.startsWith(settings.prefix())) {
-            JsonObject data = playerData(event.getPlayer());
-            data.addProperty("text", limit(content.substring(settings.prefix().length()).strip(), 1500));
-            active.publish("chat.message", data);
-        }
+        active.publishChat(playerData(event.getPlayer()), TEXT.serialize(event.message()));
     }
 
     @EventHandler
@@ -320,40 +314,55 @@ public final class PaperPlugin extends JavaPlugin implements Listener {
             sender.sendMessage("AstrBotAdapter is offline");
             return true;
         }
-        if (!active.backendMode() && args.length >= 1 && sender instanceof Player player) {
-            if (args[0].equals("ai") || args[0].equals("ai-public")) {
-                boolean publicly = args[0].equals("ai-public");
-                String question = String.join(" ", Arrays.copyOfRange(args, 1, args.length)).strip();
-                if (question.isEmpty() || !active.settings().ai() || !player.hasPermission(publicly ? "astrbot.ai.public" : "astrbot.ai")) {
-                    sender.sendMessage("Usage or permission: /astrbot ai <message>");
-                } else if (active.connections() == 0) {
-                    sender.sendMessage("AstrBot is not connected");
-                } else {
-                    JsonObject data = playerData(player);
-                    data.addProperty("text", limit(question, 1500));
-                    data.addProperty("public", publicly);
-                    active.publish("ai.request", data);
-                }
+        if (command.getName().equalsIgnoreCase("ai")) {
+            if (active.backendMode()) {
+                sender.sendMessage("Please use /ai via the Velocity proxy");
                 return true;
             }
-            if (args[0].equals("bind")) {
-                if (args.length == 2 && args[1].matches("[A-Z2-7]{8}") && active.connections() > 0) {
-                    JsonObject data = playerData(player);
-                    data.addProperty("code", args[1]);
-                    active.publish("player.bind", data);
-                    sender.sendMessage("Binding submitted to AstrBot");
-                } else {
-                    sender.sendMessage("Usage: /astrbot bind <code> (AstrBot must be connected)");
-                }
+            if (!(sender instanceof Player player)) {
+                sender.sendMessage("Only players can use /ai");
                 return true;
             }
+            String question = String.join(" ", args).strip();
+            if (question.isEmpty() || !active.settings().ai() || !player.hasPermission("astrbot.ai")) {
+                sender.sendMessage("Usage or permission: /ai <message>");
+            } else if (active.connections() == 0) {
+                sender.sendMessage("AstrBot is not connected");
+            } else {
+                String trimmed = limit(question, 1500);
+                player.sendMessage(render(active.privateEcho(player.getName(), trimmed)));
+                JsonObject data = playerData(player);
+                data.addProperty("text", trimmed);
+                active.publish("ai.request", data);
+            }
+            return true;
         }
         if (!sender.hasPermission("astrbot.admin")) {
-            sender.sendMessage("/astrbot ai <message>, /astrbot bind <code>");
+            sender.sendMessage("No permission");
             return true;
         }
         sender.sendMessage(active.admin(args));
         return true;
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        var active = host;
+        if (active == null || !command.getName().equalsIgnoreCase("astrbot")) {
+            return List.of();
+        }
+        return active.complete(args, sender.hasPermission("astrbot.admin"));
+    }
+
+    static Component render(EndpointHost.FormattedMessage formatted) {
+        String template = formatted.template();
+        List<TagResolver> resolvers = new ArrayList<>();
+        for (var entry : formatted.values().entrySet()) {
+            String key = entry.getKey();
+            template = template.replace("{" + key + "}", "<" + key + ">");
+            resolvers.add(Placeholder.unparsed(key, entry.getValue()));
+        }
+        return MINI.deserialize(template, TagResolver.resolver(resolvers));
     }
 
     private static JsonObject playerData(Player player) {
